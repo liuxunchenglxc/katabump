@@ -388,7 +388,7 @@ function getUsers() {
 
                         try {
                             const startVerifyTime = Date.now();
-                            while (Date.now() - startVerifyTime < 5000) {
+                            while (Date.now() - startVerifyTime < 20000) {
                                 // 检查 URL 或页面中的未到期提示 (如: You can't renew your server yet...)
                                 const currentUrl = page.url();
                                 const notTimeLoc = page.getByText("You can't renew your server yet");
@@ -451,17 +451,80 @@ function getUsers() {
                         if (renewFinished) break; // 还没到时间，直接结束当前用户
 
                         if (hasCaptchaError) {
-                            hadFailures = true;
-                            console.error('   >> ❌ 续期操作被网站验证码拦截。不会模拟点击或重复提交。');
-                            const captchaShot = await saveScreenshot(
-                                page,
-                                `user_${i + 1}_renew_captcha.png`
-                            );
-                            await sendTelegramMessage(
-                                `续期未完成。账号编号: ${i + 1}。原因: 网站要求完成验证码，自动流程已停止。`,
-                                captchaShot
-                            );
-                            break;
+                            console.log('   >> 检测到续期验证码，等待 Turnstile 正常生成响应令牌...');
+                            const renewTurnstile = await waitForTurnstileSuccess(page, 90000);
+
+                            if (!renewTurnstile.required || !renewTurnstile.completed) {
+                                hadFailures = true;
+                                console.error('   >> ❌ 续期验证码未完成，停止本次操作。');
+                                const captchaShot = await saveScreenshot(
+                                    page,
+                                    `user_${i + 1}_renew_captcha.png`
+                                );
+                                await sendTelegramMessage(
+                                    `续期未完成。账号编号: ${i + 1}。原因: Turnstile 未生成有效响应令牌，自动流程已停止。`,
+                                    captchaShot
+                                );
+                                break;
+                            }
+
+                            console.log('   >> 续期 Turnstile 响应令牌已生成，重新提交一次确认请求...');
+                            await confirmBtn.click();
+
+                            // 第二次提交后继续观察站点响应，防止把仍然失败的验证码误报为成功。
+                            const retryDeadline = Date.now() + 15000;
+                            let captchaRejectedAgain = false;
+                            let notTimeAfterCaptcha = false;
+                            const notTimeAfterCaptchaLoc = page.getByText("You can't renew your server yet");
+
+                            while (Date.now() < retryDeadline) {
+                                const retryUrl = page.url();
+                                if (
+                                    retryUrl.includes('renew-error') ||
+                                    await notTimeAfterCaptchaLoc.isVisible().catch(() => false)
+                                ) {
+                                    notTimeAfterCaptcha = true;
+                                    break;
+                                }
+
+                                if (await page.getByText('Please complete the captcha to continue').isVisible().catch(() => false)) {
+                                    captchaRejectedAgain = true;
+                                    break;
+                                }
+
+                                if (!await modal.isVisible().catch(() => false)) {
+                                    break;
+                                }
+                                await page.waitForTimeout(500);
+                            }
+
+                            if (notTimeAfterCaptcha) {
+                                hadFailures = false;
+                                const notTimeShot = await saveScreenshot(
+                                    page,
+                                    `user_${i + 1}_not_yet_renewable.png`
+                                );
+                                await sendTelegramMessage(
+                                    `暂无法续期。账号编号: ${i + 1}。网站提示尚未到可续期时间。`,
+                                    notTimeShot
+                                );
+                                renewFinished = true;
+                                break;
+                            }
+
+                            if (captchaRejectedAgain) {
+                                hadFailures = true;
+                                console.error('   >> ❌ 站点再次拒绝 Turnstile 响应，停止续期。');
+                                const captchaShot = await saveScreenshot(
+                                    page,
+                                    `user_${i + 1}_renew_captcha_rejected.png`
+                                );
+                                await sendTelegramMessage(
+                                    `续期未完成。账号编号: ${i + 1}。站点再次拒绝验证码响应。`,
+                                    captchaShot
+                                );
+                                break;
+                            }
                         }
 
                         // F. 检查成功 (模态框消失)
