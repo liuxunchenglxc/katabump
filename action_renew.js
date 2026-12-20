@@ -3,7 +3,7 @@ const stealth = require('puppeteer-extra-plugin-stealth')();
 const axios = require('axios');
 const fs = require('fs');
 const path = require('path');
-const { spawn, exec } = require('child_process');
+const { exec } = require('child_process');
 const http = require('http');
 
 const TG_BOT_TOKEN = process.env.TG_BOT_TOKEN;
@@ -46,7 +46,6 @@ chromium.use(stealth);
 
 // GitHub Actions 环境下的 Chrome 路径 (通常是 google-chrome)
 const CHROME_PATH = process.env.CHROME_PATH || '/usr/bin/google-chrome';
-const DEBUG_PORT = 9222;
 
 // 确保 localhost 不走代理
 process.env.NO_PROXY = 'localhost,127.0.0.1';
@@ -58,14 +57,29 @@ let PROXY_CONFIG = null;
 if (HTTP_PROXY) {
     try {
         const proxyUrl = new URL(HTTP_PROXY);
+        if (!['http:', 'https:', 'socks5:'].includes(proxyUrl.protocol)) {
+            throw new Error(`不支持的代理协议: ${proxyUrl.protocol}`);
+        }
+
+        // Webshare 的 p.webshare.io 用户名/密码认证 HTTP 代理默认端口为 80。
+        // URL 未显式填写端口时，补齐默认端口，避免生成 http://host: 这样的无效地址。
+        const defaultPort = proxyUrl.protocol === 'http:' ? '80'
+            : proxyUrl.protocol === 'https:' ? '443'
+            : null;
+        const port = proxyUrl.port || defaultPort;
+        if (!port) {
+            throw new Error('SOCKS5 代理必须显式指定端口');
+        }
+
         PROXY_CONFIG = {
-            server: `${proxyUrl.protocol}//${proxyUrl.hostname}:${proxyUrl.port}`,
+            server: `${proxyUrl.protocol}//${proxyUrl.hostname}:${port}`,
             username: proxyUrl.username ? decodeURIComponent(proxyUrl.username) : undefined,
             password: proxyUrl.password ? decodeURIComponent(proxyUrl.password) : undefined
         };
         console.log(`[代理] 检测到配置: 服务器=${PROXY_CONFIG.server}, 认证=${PROXY_CONFIG.username ? '是' : '否'}`);
     } catch (e) {
-        console.error('[代理] TODO HTTP_PROXY 格式无效。期望格式: http://user:pass@host:port 或 http://host:port');
+        console.error(`[代理] HTTP_PROXY 格式无效: ${e.message}`);
+        console.error('[代理] 期望格式: http://user:pass@host:port；Webshare backbone/rotating 用户名认证可省略端口（默认 80）');
         process.exit(1);
     }
 }
@@ -155,62 +169,7 @@ async function checkProxy() {
     }
 }
 
-function checkPort(port) {
-    return new Promise((resolve) => {
-        const req = http.get(`http://localhost:${port}/json/version`, (res) => {
-            resolve(true);
-        });
-        req.on('error', () => resolve(false));
-        req.end();
-    });
-}
 
-async function launchChrome() {
-    console.log('检查 Chrome 是否已在端口 ' + DEBUG_PORT + ' 上运行...');
-    if (await checkPort(DEBUG_PORT)) {
-        console.log('Chrome 已开启。');
-        return;
-    }
-
-    console.log(`正在启动 Chrome (路径: ${CHROME_PATH})...`);
-
-    const args = [
-        `--remote-debugging-port=${DEBUG_PORT}`,
-        '--no-first-run',
-        '--no-default-browser-check',
-        // '--headless=new', // (已被注释) 使用 xvfb-run 时不需要 headless 模式，这样可以模拟有头浏览器增加成功率
-        '--disable-gpu',
-        '--window-size=1280,720',
-        '--no-sandbox',
-        '--disable-setuid-sandbox',
-        '--user-data-dir=/tmp/chrome_user_data' // 必须指定用户数据目录，否则远程调试可能失败
-    ];
-
-    if (PROXY_CONFIG) {
-        args.push(`--proxy-server=${PROXY_CONFIG.server}`);
-        args.push('--proxy-bypass-list=<-loopback>');
-    }
-    // 添加针对 Linux 环境的额外稳定性参数
-    args.push('--disable-dev-shm-usage'); // 避免共享内存不足
-
-
-    const chrome = spawn(CHROME_PATH, args, {
-        detached: true,
-        stdio: 'ignore'
-    });
-    chrome.unref();
-
-    console.log('正在等待 Chrome 初始化...');
-    for (let i = 0; i < 20; i++) {
-        if (await checkPort(DEBUG_PORT)) break;
-        await new Promise(r => setTimeout(r, 1000));
-    }
-
-    if (!await checkPort(DEBUG_PORT)) {
-        console.error('Chrome 无法在端口 ' + DEBUG_PORT + ' 上启动');
-        throw new Error('Chrome 启动失败');
-    }
-}
 
 function getUsers() {
     // 从环境变量读取 JSON 字符串
@@ -303,39 +262,38 @@ async function attemptTurnstileCdp(page) {
         }
     }
 
-    await launchChrome();
+    console.log(`正在启动 Chrome (路径: ${CHROME_PATH})...`);
+    const launchOptions = {
+        executablePath: CHROME_PATH,
+        headless: false, // GitHub Actions 通过 xvfb-run 提供虚拟显示器
+        args: [
+            '--no-first-run',
+            '--no-default-browser-check',
+            '--disable-gpu',
+            '--window-size=1280,720',
+            '--no-sandbox',
+            '--disable-setuid-sandbox',
+            '--disable-dev-shm-usage'
+        ]
+    };
 
-    console.log(`正在连接 Chrome...`);
-    let browser;
-    for (let k = 0; k < 5; k++) {
-        try {
-            browser = await chromium.connectOverCDP(`http://localhost:${DEBUG_PORT}`);
-            console.log('连接成功！');
-            break;
-        } catch (e) {
-            console.log(`连接尝试 ${k + 1} 失败。2秒后重试...`);
-            await new Promise(r => setTimeout(r, 2000));
-        }
+    // 使用 Playwright 原生 proxy 配置传递代理认证。
+    // BrowserContext.setHTTPCredentials() 处理的是目标网站 HTTP Auth，并非代理认证。
+    if (PROXY_CONFIG) {
+        launchOptions.proxy = {
+            server: PROXY_CONFIG.server,
+            ...(PROXY_CONFIG.username ? { username: PROXY_CONFIG.username } : {}),
+            ...(PROXY_CONFIG.password ? { password: PROXY_CONFIG.password } : {})
+        };
+        console.log(`[代理] Chrome 将通过 Playwright 使用 ${PROXY_CONFIG.server}，代理认证=${PROXY_CONFIG.username ? '已配置' : '未配置'}`);
     }
 
-    if (!browser) {
-        console.error('连接失败。退出。');
-        process.exit(1);
-    }
+    const browser = await chromium.launch(launchOptions);
+    console.log('Chrome 启动成功！');
 
-    const context = browser.contexts()[0];
-    let page = context.pages().length > 0 ? context.pages()[0] : await context.newPage();
+    const context = await browser.newContext();
+    let page = await context.newPage();
     page.setDefaultTimeout(60000);
-
-    if (PROXY_CONFIG && PROXY_CONFIG.username) {
-        console.log('[代理] 正在设置认证...');
-        await context.setHTTPCredentials({
-            username: PROXY_CONFIG.username,
-            password: PROXY_CONFIG.password
-        });
-    } else {
-        await context.setHTTPCredentials(null);
-    }
 
     await page.addInitScript(INJECTED_SCRIPT);
     console.log('注入脚本已添加。');
