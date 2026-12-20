@@ -176,7 +176,7 @@ async function clickTurnstileCheckbox(page, maxAttempts = 15) {
 }
 
 // 等待 Turnstile 生成表单响应令牌。该隐藏字段由官方 widget 在挑战成功后填充；令牌值不写入日志。
-async function waitForTurnstileSuccess(page, timeoutMs = 90000, previousToken = '') {
+async function waitForTurnstileSuccess(page, timeoutMs = 90000) {
     if (await page.locator('.cf-turnstile').count() === 0) {
         return { required: false, completed: true };
     }
@@ -184,24 +184,24 @@ async function waitForTurnstileSuccess(page, timeoutMs = 90000, previousToken = 
     console.log(`   >> 检测到 Turnstile，等待响应令牌生成（最多 ${Math.round(timeoutMs / 1000)} 秒）...`);
     const responseField = page.locator('input[name="cf-turnstile-response"]');
     const deadline = Date.now() + timeoutMs;
-    let previousToken = '';
+    let observedToken = '';
     let tokenStableSince = 0;
 
     while (Date.now() < deadline) {
         const token = await responseField.inputValue({ timeout: 500 }).catch(() => '');
 
-        if (token.trim() && token !== previousToken) {
-            if (token === previousToken) {
+        if (token.trim()) {
+            if (token === observedToken) {
                 if (Date.now() - tokenStableSince >= 500) {
                     console.log('   >> Turnstile 响应令牌已生成并稳定。');
                     return { required: true, completed: true };
                 }
             } else {
-                previousToken = token;
+                observedToken = token;
                 tokenStableSince = Date.now();
             }
         } else {
-            previousToken = '';
+            observedToken = '';
             tokenStableSince = 0;
         }
 
@@ -275,28 +275,30 @@ async function attemptTurnstileCdp(page) {
                 console.log(`>> 计算点击坐标: (${clickX.toFixed(2)}, ${clickY.toFixed(2)})`);
 
                 const client = await page.context().newCDPSession(page);
+                try {
+                    await client.send('Input.dispatchMouseEvent', {
+                        type: 'mousePressed',
+                        x: clickX,
+                        y: clickY,
+                        button: 'left',
+                        clickCount: 1
+                    });
 
-                await client.send('Input.dispatchMouseEvent', {
-                    type: 'mousePressed',
-                    x: clickX,
-                    y: clickY,
-                    button: 'left',
-                    clickCount: 1
-                });
+                    await new Promise(r => setTimeout(r, 80));
 
-                await new Promise(r => setTimeout(r, 50 + Math.random() * 100));
+                    await client.send('Input.dispatchMouseEvent', {
+                        type: 'mouseReleased',
+                        x: clickX,
+                        y: clickY,
+                        button: 'left',
+                        clickCount: 1
+                    });
 
-                await client.send('Input.dispatchMouseEvent', {
-                    type: 'mouseReleased',
-                    x: clickX,
-                    y: clickY,
-                    button: 'left',
-                    clickCount: 1
-                });
-
-                console.log('>> CDP 点击已发送。');
-                await client.detach();
-                return true;
+                    console.log('>> CDP 点击已发送。');
+                    return true;
+                } finally {
+                    await client.detach().catch(() => { });
+                }
             }
         } catch (e) { }
     }
@@ -424,11 +426,7 @@ async function attemptTurnstileCdp(page) {
                 }
             }
 
-            const turnstileResult = await waitForTurnstileSuccess(
-                page,
-                90000,
-                initialTurnstileToken
-            );
+            const turnstileResult = await waitForTurnstileSuccess(page, 90000);
             if (!turnstileResult.completed) {
                 hadFailures = true;
                 const reason = 'Turnstile 在 90 秒内未报告验证成功；本次登录已停止，未提交表单。';
@@ -631,11 +629,7 @@ async function attemptTurnstileCdp(page) {
                                 console.log('   >> 续期 Turnstile 点击事件已发送，等待验证结果...');
                             }
 
-                            const renewTurnstile = await waitForTurnstileSuccess(
-                                page,
-                                90000,
-                                initialRenewToken
-                            );
+                            const renewTurnstile = await waitForTurnstileSuccess(page, 90000);
 
                             if (!renewTurnstile.required || !renewTurnstile.completed) {
                                 hadFailures = true;
