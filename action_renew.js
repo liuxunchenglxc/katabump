@@ -76,6 +76,59 @@ if (HTTP_PROXY) {
     }
 }
 
+const INJECTED_SCRIPT = `
+(function() {
+    if (window.self === window.top) return;
+
+    // 1. 模拟鼠标屏幕坐标
+    try {
+        function getRandomInt(min, max) {
+            return Math.floor(Math.random() * (max - min + 1)) + min;
+        }
+        let screenX = getRandomInt(800, 1200);
+        let screenY = getRandomInt(400, 600);
+        
+        Object.defineProperty(MouseEvent.prototype, 'screenX', { value: screenX });
+        Object.defineProperty(MouseEvent.prototype, 'screenY', { value: screenY });
+    } catch (e) { }
+
+    // 2. 简单的 attachShadow Hook
+    try {
+        const originalAttachShadow = Element.prototype.attachShadow;
+        
+        Element.prototype.attachShadow = function(init) {
+            const shadowRoot = originalAttachShadow.call(this, init);
+            
+            if (shadowRoot) {
+                const checkAndReport = () => {
+                    const checkbox = shadowRoot.querySelector('input[type="checkbox"]');
+                    if (checkbox) {
+                        const rect = checkbox.getBoundingClientRect();
+                        if (rect.width > 0 && rect.height > 0 && window.innerWidth > 0 && window.innerHeight > 0) {
+                            const xRatio = (rect.left + rect.width / 2) / window.innerWidth;
+                            const yRatio = (rect.top + rect.height / 2) / window.innerHeight;
+                            window.__turnstile_data = { xRatio, yRatio };
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+
+                if (!checkAndReport()) {
+                    const observer = new MutationObserver(() => {
+                        if (checkAndReport()) observer.disconnect();
+                    });
+                    observer.observe(shadowRoot, { childList: true, subtree: true });
+                }
+            }
+            return shadowRoot;
+        };
+    } catch (e) {
+        console.error('[注入] Hook attachShadow 失败:', e);
+    }
+})();
+`;
+
 // 辅助函数：检测代理是否可用
 async function checkProxy() {
     if (!PROXY_CONFIG) return true;
@@ -108,8 +161,22 @@ async function checkProxy() {
     }
 }
 
+// 在页面中寻找 Turnstile 复选框，并发送一次真实的浏览器鼠标按下/释放事件。
+async function clickTurnstileCheckbox(page, maxAttempts = 15) {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const clicked = await attemptTurnstileCdp(page);
+        if (clicked) return true;
+
+        if (attempt < maxAttempts) {
+            console.log(`   >> [Turnstile ${attempt}/${maxAttempts}] 尚未取得复选框坐标，继续等待...`);
+            await page.waitForTimeout(1000);
+        }
+    }
+    return false;
+}
+
 // 等待 Turnstile 生成表单响应令牌。该隐藏字段由官方 widget 在挑战成功后填充；令牌值不写入日志。
-async function waitForTurnstileSuccess(page, timeoutMs = 90000) {
+async function waitForTurnstileSuccess(page, timeoutMs = 90000, previousToken = '') {
     if (await page.locator('.cf-turnstile').count() === 0) {
         return { required: false, completed: true };
     }
@@ -123,7 +190,7 @@ async function waitForTurnstileSuccess(page, timeoutMs = 90000) {
     while (Date.now() < deadline) {
         const token = await responseField.inputValue({ timeout: 500 }).catch(() => '');
 
-        if (token.trim()) {
+        if (token.trim() && token !== previousToken) {
             if (token === previousToken) {
                 if (Date.now() - tokenStableSince >= 500) {
                     console.log('   >> Turnstile 响应令牌已生成并稳定。');
@@ -187,6 +254,55 @@ function getUsers() {
     return [];
 }
 
+async function attemptTurnstileCdp(page) {
+    const frames = page.frames();
+    for (const frame of frames) {
+        try {
+            const data = await frame.evaluate(() => window.__turnstile_data).catch(() => null);
+
+            if (data) {
+                console.log('>> 在 frame 中发现 Turnstile。比例:', data);
+
+                const iframeElement = await frame.frameElement();
+                if (!iframeElement) continue;
+
+                const box = await iframeElement.boundingBox();
+                if (!box) continue;
+
+                const clickX = box.x + (box.width * data.xRatio);
+                const clickY = box.y + (box.height * data.yRatio);
+
+                console.log(`>> 计算点击坐标: (${clickX.toFixed(2)}, ${clickY.toFixed(2)})`);
+
+                const client = await page.context().newCDPSession(page);
+
+                await client.send('Input.dispatchMouseEvent', {
+                    type: 'mousePressed',
+                    x: clickX,
+                    y: clickY,
+                    button: 'left',
+                    clickCount: 1
+                });
+
+                await new Promise(r => setTimeout(r, 50 + Math.random() * 100));
+
+                await client.send('Input.dispatchMouseEvent', {
+                    type: 'mouseReleased',
+                    x: clickX,
+                    y: clickY,
+                    button: 'left',
+                    clickCount: 1
+                });
+
+                console.log('>> CDP 点击已发送。');
+                await client.detach();
+                return true;
+            }
+        } catch (e) { }
+    }
+    return false;
+}
+
 (async () => {
     const users = getUsers();
     if (users.length === 0) {
@@ -232,6 +348,7 @@ function getUsers() {
     console.log('Chrome 启动成功！');
 
     const context = await browser.newContext();
+    await context.addInitScript(INJECTED_SCRIPT);
     let page = await context.newPage();
     page.setDefaultTimeout(60000);
 
@@ -276,7 +393,42 @@ function getUsers() {
             }
             console.log('登录凭据输入校验通过。');
 
-            const turnstileResult = await waitForTurnstileSuccess(page, 90000);
+            const turnstileWidgetPresent = await page.locator('.cf-turnstile').count() > 0;
+            let initialTurnstileToken = '';
+            if (turnstileWidgetPresent) {
+                initialTurnstileToken = await page
+                    .locator('input[name="cf-turnstile-response"]')
+                    .inputValue()
+                    .catch(() => '');
+
+                if (!initialTurnstileToken.trim()) {
+                    console.log('   >> 正在点击 Turnstile 复选框...');
+                    const clicked = await clickTurnstileCheckbox(page, 15);
+                    if (!clicked) {
+                        hadFailures = true;
+                        const reason = '未能定位 Turnstile 复选框，未提交登录表单。';
+                        console.error(`   >> ❌ ${reason}`);
+                        const screenshotPath = await saveScreenshot(
+                            page,
+                            `user_${i + 1}_turnstile_not_found.png`
+                        );
+                        await sendTelegramMessage(
+                            `登录未执行。账号编号: ${i + 1}。原因: ${reason}`,
+                            screenshotPath
+                        );
+                        continue;
+                    }
+                    console.log('   >> Turnstile 点击事件已发送，等待验证结果...');
+                } else {
+                    console.log('   >> 检测到已有 Turnstile 响应令牌，等待其稳定...');
+                }
+            }
+
+            const turnstileResult = await waitForTurnstileSuccess(
+                page,
+                90000,
+                initialTurnstileToken
+            );
             if (!turnstileResult.completed) {
                 hadFailures = true;
                 const reason = 'Turnstile 在 90 秒内未报告验证成功；本次登录已停止，未提交表单。';
@@ -458,8 +610,32 @@ function getUsers() {
                         if (renewFinished) break; // 还没到时间，直接结束当前用户
 
                         if (hasCaptchaError) {
-                            console.log('   >> 检测到续期验证码，等待 Turnstile 正常生成响应令牌...');
-                            const renewTurnstile = await waitForTurnstileSuccess(page, 90000);
+                            console.log('   >> 检测到续期验证码，检查 Turnstile 复选框...');
+                            const renewTokenField = page.locator('input[name="cf-turnstile-response"]');
+                            const initialRenewToken = await renewTokenField.inputValue().catch(() => '');
+                            if (!initialRenewToken.trim()) {
+                                const clicked = await clickTurnstileCheckbox(page, 15);
+                                if (!clicked) {
+                                    hadFailures = true;
+                                    console.error('   >> ❌ 未能定位续期 Turnstile 复选框，停止本次操作。');
+                                    const captchaShot = await saveScreenshot(
+                                        page,
+                                        `user_${i + 1}_renew_captcha_not_found.png`
+                                    );
+                                    await sendTelegramMessage(
+                                        `续期未完成。账号编号: ${i + 1}。未能定位 Turnstile 复选框。`,
+                                        captchaShot
+                                    );
+                                    break;
+                                }
+                                console.log('   >> 续期 Turnstile 点击事件已发送，等待验证结果...');
+                            }
+
+                            const renewTurnstile = await waitForTurnstileSuccess(
+                                page,
+                                90000,
+                                initialRenewToken
+                            );
 
                             if (!renewTurnstile.required || !renewTurnstile.completed) {
                                 hadFailures = true;
