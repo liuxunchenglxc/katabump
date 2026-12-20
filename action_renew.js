@@ -49,7 +49,7 @@ let PROXY_CONFIG = null;
 if (HTTP_PROXY) {
     try {
         const proxyUrl = new URL(HTTP_PROXY);
-        if (!['http:', 'https:', 'socks5:'].includes(proxyUrl.protocol)) {
+        if (!['http:', 'https:'].includes(proxyUrl.protocol)) {
             throw new Error(`不支持的代理协议: ${proxyUrl.protocol}`);
         }
 
@@ -125,8 +125,8 @@ async function waitForTurnstileSuccess(page, timeoutMs = 90000) {
 
         let successMarker = false;
         for (const frame of page.frames()) {
-            const frameText = await frame.locator('body').innerText().catch(() => '');
-            if (/\\bSuccess!\\b/i.test(frameText)) {
+            const frameText = await frame.locator('body').innerText({ timeout: 500 }).catch(() => '');
+            if (/\bSuccess!\b/i.test(frameText)) {
                 successMarker = true;
                 break;
             }
@@ -243,7 +243,6 @@ function getUsers() {
         try {
             if (page.isClosed()) {
                 page = await context.newPage();
-                await page.addInitScript(INJECTED_SCRIPT);
             }
 
             // 每次处理账号前先清理会话，再打开登录页。
@@ -338,14 +337,14 @@ function getUsers() {
             }
 
             // --- Renew 逻辑 ---
-            let renewSuccess = false;
-            // 2. 一个扁平化的主循环：尝试 Renew 整个流程 (最多 20 次)
+            let renewFinished = false;
+            // 有限重试仅用于页面模态框未正常加载；不盲目重复提交续期请求。
             for (let attempt = 1; attempt <= 3; attempt++) {
                 let hasCaptchaError = false;
 
                 // 1. 如果是重试 (attempt > 1)，说明之前失败了或者刚刷新完页面
                 // 我们直接开始寻找 Renew 按钮
-                console.log(`\n[尝试 ${attempt}/20] 正在寻找 Renew 按钮...`);
+                console.log(`\n[尝试 ${attempt}/3] 正在寻找 Renew 按钮...`);
 
                 const renewBtn = page.getByRole('button', { name: 'Renew', exact: true }).first();
                 try {
@@ -406,15 +405,17 @@ function getUsers() {
                                     console.log(`   >> ⏳ 暂无法续期。下次可用时间: ${dateStr}`);
 
                                     // 截图证明
-                                    const photoDir = path.join(process.cwd(), 'screenshots');
-                                    if (!fs.existsSync(photoDir)) fs.mkdirSync(photoDir, { recursive: true });
-                                    const safeUser = user.username.replace(/[^a-z0-9]/gi, '_');
-                                    const skipShotPath = path.join(photoDir, `${safeUser}_skip.png`);
-                                    try { await page.screenshot({ path: skipShotPath, fullPage: true }); } catch (e) { }
+                                    const skipShotPath = await saveScreenshot(
+                                        page,
+                                        `user_${i + 1}_not_yet_renewable.png`
+                                    );
 
-                                    await sendTelegramMessage(`⏳ *暂无法续期 (跳过)*\n用户: ${user.username}\n原因: 还没到时间\n下次可用: ${dateStr}`, skipShotPath);
+                                    await sendTelegramMessage(
+                                        `暂无法续期。账号编号: ${i + 1}。原因: 还没到时间。下次可用: ${dateStr}`,
+                                        skipShotPath
+                                    );
 
-                                    renewSuccess = true; // 标记完成，跳出重试
+                                    renewFinished = true; // 标记完成，跳出重试
                                     try {
                                         const closeBtn = modal.getByRole('button', { name: 'Close' });
                                         if (await closeBtn.isVisible()) await closeBtn.click();
@@ -433,7 +434,7 @@ function getUsers() {
                             }
                         } catch (e) { }
 
-                        if (renewSuccess) break; // 还没到时间，直接结束当前用户
+                        if (renewFinished) break; // 还没到时间，直接结束当前用户
 
                         if (hasCaptchaError) {
                             console.error('   >> ❌ 续期操作被网站验证码拦截。不会模拟点击或重复提交。');
@@ -454,14 +455,16 @@ function getUsers() {
                             console.log('   >> ✅ Modal closed. Renew successful!');
 
                             // 截图成功状态
-                            const photoDir = path.join(process.cwd(), 'screenshots');
-                            if (!fs.existsSync(photoDir)) fs.mkdirSync(photoDir, { recursive: true });
-                            const safeUser = user.username.replace(/[^a-z0-9]/gi, '_');
-                            const successShotPath = path.join(photoDir, `${safeUser}_success.png`);
-                            try { await page.screenshot({ path: successShotPath, fullPage: true }); } catch (e) { }
+                            const successShotPath = await saveScreenshot(
+                                page,
+                                `user_${i + 1}_renew_success.png`
+                            );
 
-                            await sendTelegramMessage(`✅ *续期成功*\n用户: ${user.username}\n状态: 服务器已成功续期！`, successShotPath);
-                            renewSuccess = true;
+                            await sendTelegramMessage(
+                                `续期成功。账号编号: ${i + 1}。服务器已成功续期。`,
+                                successShotPath
+                            );
+                            renewFinished = true;
                             break;
                         } else {
                             console.error('   >> ⚠️ 模态框仍打开，续期结果无法确认；停止自动重试以避免重复提交。');
@@ -494,21 +497,16 @@ function getUsers() {
                 }
             }
         } catch (err) {
-            console.error(`Error processing user:`, err);
+            console.error(`处理账号 ${i + 1} 时发生错误:`, err.message);
+            const errorShot = await saveScreenshot(page, `user_${i + 1}_error.png`);
+            await sendTelegramMessage(
+                `账号处理失败。账号编号: ${i + 1}。错误: ${err.message}`,
+                errorShot
+            );
         }
 
-        // Snapshot before handling next user
-        // In GitHub Actions, we save to 'screenshots' dir
-        const photoDir = path.join(process.cwd(), 'screenshots');
-        if (!fs.existsSync(photoDir)) fs.mkdirSync(photoDir, { recursive: true });
-        // 使用不包含账号信息的编号作为文件名 (避免公开 Artifact 暴露真实邮箱)
-        const screenshotPath = path.join(photoDir, `user_${i + 1}.png`);
-        try {
-            await page.screenshot({ path: screenshotPath, fullPage: true });
-            console.log(`截图已保存至: ${screenshotPath}`);
-        } catch (e) {
-            console.log('截图失败:', e.message);
-        }
+        // 每个账号处理结束后保存最终页面状态。
+        await saveScreenshot(page, `user_${i + 1}.png`);
 
         console.log(`用户处理完成\n`);
     }
