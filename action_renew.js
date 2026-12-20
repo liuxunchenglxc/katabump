@@ -412,19 +412,48 @@ async function attemptTurnstileCdp(page) {
 
                 await page.getByRole('button', { name: 'Login', exact: true }).click();
 
-                // User Request: Check for incorrect password
-                try {
-                    const errorMsg = page.getByText('Incorrect password or no account');
-                    if (await errorMsg.isVisible({ timeout: 3000 })) {
-                        console.error(`   >> ❌ 登录失败: 用户 ${user.username} 账号或密码错误`);
-                        const failShotPath = path.join(photoDir, `${safeUsername}.png`);
-                        try { await page.screenshot({ path: failShotPath, fullPage: true }); } catch (e) { }
+                // 等待登录跳转，避免登录尚未完成就继续寻找服务器入口。
+                await page.waitForURL(
+                    url => !url.pathname.startsWith('/auth/login') || url.searchParams.has('error'),
+                    { timeout: 20000 }
+                ).catch(() => { });
 
-                        await sendTelegramMessage(`❌ *登录失败*\n用户: ${user.username}\n原因: 账号或密码错误`, failShotPath);
+                const loginUrl = new URL(page.url());
+                if (loginUrl.pathname.startsWith('/auth/login')) {
+                    const loginError = loginUrl.searchParams.get('error');
+                    const pageText = await page.locator('body').innerText().catch(() => '');
+                    const isCaptchaError = loginError === 'captcha';
+                    const isPasswordError = pageText.includes('Incorrect password or no account');
+                    const reason = isCaptchaError
+                        ? '验证码校验失败（error=captcha）'
+                        : isPasswordError
+                            ? '账号或密码错误'
+                            : loginError
+                                ? `登录失败（error=${loginError}）`
+                                : '登录后仍停留在登录页面';
 
-                        continue;
+                    console.error(`   >> ❌ ${reason}；当前 URL: ${page.url()}`);
+
+                    // 保存登录失败页面，便于确认网站实际返回的验证/错误状态。
+                    const screenshotDir = path.join(process.cwd(), 'screenshots');
+                    if (!fs.existsSync(screenshotDir)) {
+                        fs.mkdirSync(screenshotDir, { recursive: true });
                     }
-                } catch (e) { }
+                    const failShotPath = path.join(screenshotDir, `user_${i + 1}_login_failed.png`);
+                    try {
+                        await page.screenshot({ path: failShotPath, fullPage: true });
+                    } catch (e) {
+                        console.log('登录失败截图保存失败:', e.message);
+                    }
+
+                    await sendTelegramMessage(
+                        `❌ *登录失败*\n用户: ${user.username}\n原因: ${reason}\n当前页面: ${page.url()}`,
+                        failShotPath
+                    );
+
+                    // 登录没有成功，不再进入服务器列表链接定位和续期流程。
+                    continue;
+                }
 
             } catch (e) {
                 console.log('登录错误:', e.message);
