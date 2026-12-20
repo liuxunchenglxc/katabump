@@ -145,11 +145,10 @@ async function waitForTurnstileSuccess(page, timeoutMs = 90000) {
 }
 
 async function saveScreenshot(page, filename) {
-    const screenshotDir = path.join(process.cwd(), 'screenshots');
-    fs.mkdirSync(screenshotDir, { recursive: true });
-    const screenshotPath = path.join(screenshotDir, filename);
-
     try {
+        const screenshotDir = path.join(process.cwd(), 'screenshots');
+        fs.mkdirSync(screenshotDir, { recursive: true });
+        const screenshotPath = path.join(screenshotDir, filename);
         await page.screenshot({ path: screenshotPath, fullPage: true });
         console.log(`截图已保存至: ${screenshotPath}`);
         return screenshotPath;
@@ -333,8 +332,16 @@ function getUsers() {
                 // 不依赖 See/查看 等可本地化的链接文字，直接按服务器编辑页 URL 定位。
                 const serverEditLink = page.locator('table tbody tr a[href*="/servers/edit"]:visible').first();
                 await serverEditLink.waitFor({ state: 'visible', timeout: 30000 });
-                console.log(`找到服务器入口: ${await serverEditLink.getAttribute('href')}`);
-                await serverEditLink.click();
+                const serverEditHref = await serverEditLink.getAttribute('href');
+                console.log(`找到服务器入口: ${serverEditHref}`);
+                await Promise.all([
+                    page.waitForURL(
+                        url => url.pathname === '/servers/edit',
+                        { timeout: 20000 }
+                    ),
+                    serverEditLink.click()
+                ]);
+                console.log(`已进入服务器编辑页: ${page.url()}`);
             } catch (e) {
                 hadFailures = true;
                 const editLinkCount = await page.locator('a[href*="/servers/edit"]:visible').count().catch(() => 0);
@@ -344,18 +351,18 @@ function getUsers() {
 
             // --- Renew 逻辑 ---
             let renewFinished = false;
-            // 有限重试仅用于页面模态框未正常加载；不盲目重复提交续期请求。
-            for (let attempt = 1; attempt <= 3; attempt++) {
+            // 每个账号只提交一次续期操作，验证码处理单独允许一次确认重试。
+            for (let attempt = 1; attempt <= 1; attempt++) {
                 let hasCaptchaError = false;
 
                 // 1. 如果是重试 (attempt > 1)，说明之前失败了或者刚刷新完页面
                 // 我们直接开始寻找 Renew 按钮
-                console.log(`\n[尝试 ${attempt}/3] 正在寻找 Renew 按钮...`);
+                console.log(`\n[尝试 ${attempt}/1] 正在寻找 Renew 按钮...`);
 
                 const renewBtn = page.getByRole('button', { name: 'Renew', exact: true }).first();
                 try {
                     // 稍微等待一下，防止页面刚刷新还没渲染出来
-                    await renewBtn.waitFor({ state: 'visible', timeout: 5000 });
+                    await renewBtn.waitFor({ state: 'visible', timeout: 15000 });
                 } catch (e) { }
 
                 if (await renewBtn.isVisible()) {
