@@ -108,35 +108,37 @@ async function checkProxy() {
     }
 }
 
-// 只等待 Turnstile 自身明确显示成功；不模拟点击或伪造验证状态。
+// 等待 Turnstile 生成表单响应令牌。该隐藏字段由官方 widget 在挑战成功后填充；令牌值不写入日志。
 async function waitForTurnstileSuccess(page, timeoutMs = 90000) {
     if (await page.locator('.cf-turnstile').count() === 0) {
         return { required: false, completed: true };
     }
 
-    console.log(`   >> 检测到 Turnstile，等待正常完成（最多 ${Math.round(timeoutMs / 1000)} 秒）...`);
+    console.log(`   >> 检测到 Turnstile，等待响应令牌生成（最多 ${Math.round(timeoutMs / 1000)} 秒）...`);
+    const responseField = page.locator('input[name="cf-turnstile-response"]');
     const deadline = Date.now() + timeoutMs;
+    let previousToken = '';
+    let tokenStableSince = 0;
 
     while (Date.now() < deadline) {
-        const token = await page
-            .locator('input[name="cf-turnstile-response"]')
-            .inputValue()
-            .catch(() => '');
+        const token = await responseField.inputValue({ timeout: 500 }).catch(() => '');
 
-        let successMarker = false;
-        for (const frame of page.frames()) {
-            const frameText = await frame.locator('body').innerText({ timeout: 500 }).catch(() => '');
-            if (/\bSuccess!\b/i.test(frameText)) {
-                successMarker = true;
-                break;
+        if (token.trim()) {
+            if (token === previousToken) {
+                if (Date.now() - tokenStableSince >= 500) {
+                    console.log('   >> Turnstile 响应令牌已生成并稳定。');
+                    return { required: true, completed: true };
+                }
+            } else {
+                previousToken = token;
+                tokenStableSince = Date.now();
             }
+        } else {
+            previousToken = '';
+            tokenStableSince = 0;
         }
 
-        if (token.trim().length > 0 && successMarker) {
-            console.log('   >> Turnstile 已显示成功状态，响应字段也已生成。');
-            return { required: true, completed: true };
-        }
-        await page.waitForTimeout(1000);
+        await page.waitForTimeout(250);
     }
 
     return { required: true, completed: false };
