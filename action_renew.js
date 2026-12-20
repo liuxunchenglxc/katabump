@@ -430,13 +430,16 @@ async function attemptTurnstileCdp(page) {
                 console.log('登录错误:', e.message);
             }
 
-            console.log('正在寻找 "See" 链接...');
+            console.log('正在寻找服务器编辑链接...');
             try {
-                await page.getByRole('link', { name: 'See' }).first().waitFor({ timeout: 15000 });
-                await page.waitForTimeout(1000);
-                await page.getByRole('link', { name: 'See' }).first().click();
+                // 不依赖 See/查看 等可本地化的链接文字，直接按服务器编辑页 URL 定位。
+                const serverEditLink = page.locator('table tbody tr a[href*="/servers/edit"]:visible').first();
+                await serverEditLink.waitFor({ state: 'visible', timeout: 30000 });
+                console.log(`找到服务器入口: ${await serverEditLink.getAttribute('href')}`);
+                await serverEditLink.click();
             } catch (e) {
-                console.log('未找到 "See" 按钮。');
+                const editLinkCount = await page.locator('a[href*="/servers/edit"]:visible').count().catch(() => 0);
+                console.log(`未找到服务器编辑链接。当前 URL: ${page.url()}；匹配链接数: ${editLinkCount}`);
                 continue;
             }
 
