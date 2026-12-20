@@ -237,6 +237,7 @@ function getUsers() {
     page.setDefaultTimeout(60000);
 
     console.log('浏览器初始化完成。');
+    let hadFailures = false;
 
     for (let i = 0; i < users.length; i++) {
         const user = users[i];
@@ -278,6 +279,7 @@ function getUsers() {
 
             const turnstileResult = await waitForTurnstileSuccess(page, 90000);
             if (!turnstileResult.completed) {
+                hadFailures = true;
                 const reason = 'Turnstile 在 90 秒内未报告验证成功；本次登录已停止，未提交表单。';
                 console.error(`   >> ❌ ${reason}`);
                 const screenshotPath = await saveScreenshot(
@@ -301,6 +303,7 @@ function getUsers() {
 
             const loginUrl = new URL(page.url());
             if (loginUrl.pathname === '/auth/login') {
+                hadFailures = true;
                 const loginError = loginUrl.searchParams.get('error');
                 const pageText = await page.locator('body').innerText().catch(() => '');
                 const reason = loginError === 'captcha'
@@ -333,6 +336,7 @@ function getUsers() {
                 console.log(`找到服务器入口: ${await serverEditLink.getAttribute('href')}`);
                 await serverEditLink.click();
             } catch (e) {
+                hadFailures = true;
                 const editLinkCount = await page.locator('a[href*="/servers/edit"]:visible').count().catch(() => 0);
                 console.log(`未找到服务器编辑链接。当前 URL: ${page.url()}；匹配链接数: ${editLinkCount}`);
                 continue;
@@ -359,9 +363,17 @@ function getUsers() {
                     console.log('Renew 按钮已点击。等待模态框...');
 
                     const modal = page.locator('#renew-modal');
-                    try { await modal.waitFor({ state: 'visible', timeout: 5000 }); } catch (e) {
-                        console.log('模态框未出现？重试中...');
-                        continue;
+                    try {
+                        await modal.waitFor({ state: 'visible', timeout: 10000 });
+                    } catch (e) {
+                        hadFailures = true;
+                        console.error('续期按钮已点击，但模态框未出现；停止自动重试。');
+                        const modalShot = await saveScreenshot(page, `user_${i + 1}_renew_modal_timeout.png`);
+                        await sendTelegramMessage(
+                            `续期未执行。账号编号: ${i + 1}。点击 Renew 后模态框未出现。`,
+                            modalShot
+                        );
+                        break;
                     }
 
                     // 准备点击模态框中的确认 Renew 按钮
@@ -439,6 +451,7 @@ function getUsers() {
                         if (renewFinished) break; // 还没到时间，直接结束当前用户
 
                         if (hasCaptchaError) {
+                            hadFailures = true;
                             console.error('   >> ❌ 续期操作被网站验证码拦截。不会模拟点击或重复提交。');
                             const captchaShot = await saveScreenshot(
                                 page,
@@ -469,6 +482,7 @@ function getUsers() {
                             renewFinished = true;
                             break;
                         } else {
+                            hadFailures = true;
                             console.error('   >> ⚠️ 模态框仍打开，续期结果无法确认；停止自动重试以避免重复提交。');
                             const unknownShot = await saveScreenshot(
                                 page,
@@ -481,6 +495,7 @@ function getUsers() {
                             break;
                         }
                     } else {
+                        hadFailures = true;
                         console.error('   >> 未找到模态框内的确认按钮，停止本次续期。');
                         const modalShot = await saveScreenshot(
                             page,
@@ -494,11 +509,18 @@ function getUsers() {
                     }
 
                 } else {
-                    console.log('未找到 Renew 按钮 (服务器可能已续期或页面加载错误)。');
+                    hadFailures = true;
+                    console.error('未找到 Renew 按钮，无法确认服务器是否已经续期。');
+                    const renewMissingShot = await saveScreenshot(page, `user_${i + 1}_renew_button_missing.png`);
+                    await sendTelegramMessage(
+                        `续期状态无法确认。账号编号: ${i + 1}。未找到 Renew 按钮。`,
+                        renewMissingShot
+                    );
                     break;
                 }
             }
         } catch (err) {
+            hadFailures = true;
             console.error(`处理账号 ${i + 1} 时发生错误:`, err.message);
             const errorShot = await saveScreenshot(page, `user_${i + 1}_error.png`);
             await sendTelegramMessage(
@@ -513,7 +535,12 @@ function getUsers() {
         console.log(`用户处理完成\n`);
     }
 
-    console.log('完成。');
     await browser.close();
-    process.exit(0);
+    if (hadFailures) {
+        console.error('运行结束：存在未完成或无法确认的账号任务。');
+        process.exitCode = 1;
+    } else {
+        console.log('运行结束：所有账号任务均已正常处理。');
+        process.exitCode = 0;
+    }
 })();
