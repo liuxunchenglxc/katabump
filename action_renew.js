@@ -499,7 +499,6 @@ function getUsers() {
                             }
 
                             if (notTimeAfterCaptcha) {
-                                hadFailures = false;
                                 const notTimeShot = await saveScreenshot(
                                     page,
                                     `user_${i + 1}_not_yet_renewable.png`
