@@ -18,6 +18,9 @@ jobs:
       with:
         node-version: '20'
         
+    - name: Validate JavaScript Syntax
+      run: node --check action_renew.js
+
     - name: Install Dependencies
       run: |
         sudo apt-get update
